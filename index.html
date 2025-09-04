@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Acuity — Teacher Availability</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:#f8f6f2; color:#111; }
+    .wrap { max-width: 980px; margin: 40px auto; padding: 0 16px; }
+    .controls { display:flex; gap:12px; align-items:center; margin-bottom:18px; flex-wrap:wrap; }
+    label { display:flex; gap:8px; align-items:center; }
+    input, select, button { padding:10px 12px; border:1px solid #ddd; border-radius:12px; background:#fff; }
+    button { cursor:pointer; }
+    .grid { display:grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap:16px; }
+    .slot { background:#fff; border:1px solid #e7e2da; border-radius:18px; padding:22px; text-align:center; }
+    .slot .time { font-size:24px; font-weight:700; margin-bottom:6px; }
+    .slot .count { font-size:13px; opacity:.7; }
+    .legend { font-size:12px; opacity:.75; margin-top:8px; }
+    @media (max-width: 720px) { .grid { grid-template-columns: repeat(2, minmax(0,1fr)); } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1 style="font-size:22px; margin-bottom:8px;">Teacher availability</h1>
+    <div class="controls">
+      <label>Date <input id="date" type="date"></label>
+      <label>Timezone
+        <select id="tz">
+          <option value="Atlantic/Bermuda">Atlantic/Bermuda</option>
+          <option value="America/New_York">America/New_York</option>
+          <option value="America/Toronto">America/Toronto</option>
+          <option value="Asia/Manila">Asia/Manila</option>
+        </select>
+      </label>
+      <button id="load">Load availability</button>
+    </div>
+    <div id="tzLabel" style="font-size:12px; margin-bottom:12px; opacity:.7;"></div>
+    <div id="grid" class="grid"></div>
+    <div class="legend">Tip: click a time to see which teachers are available.</div>
+  </div>
+
+  <script>
+    // ---- Config from you ----
+    const WORKER_BASE = 'https://acuity-webhook-proxy.kent-bd9.workers.dev'; // no trailing slash
+    const TEACHERS = [
+      { calendarID: '10936488', name: 'Rubelys',  appointmentTypeID: '72815778' },
+      { calendarID: '10936421', name: 'Mayerlin', appointmentTypeID: '72815744' },
+      { calendarID: '10936426', name: 'Rainer',   appointmentTypeID: '72815767' },
+      { calendarID: '10936428', name: 'Nelsy',    appointmentTypeID: '72815757' },
+      { calendarID: '10936416', name: 'Daniel',   appointmentTypeID: '72815729' },
+    ];
+    const TOTAL_TEACHERS = TEACHERS.length;
+
+    // ---- Elements ----
+    const dateEl = document.getElementById('date');
+    const tzEl = document.getElementById('tz');
+    const gridEl = document.getElementById('grid');
+    const tzLabel = document.getElementById('tzLabel');
+
+    // default date = today in client tz
+    const today = new Date();
+    dateEl.value = today.toISOString().slice(0,10);
+
+    document.getElementById('load').addEventListener('click', load);
+
+    async function load() {
+      gridEl.innerHTML = 'Loading...';
+      const date = dateEl.value;
+      const timezone = tzEl.value;
+      tzLabel.textContent = `TIME ZONE: ${timezone}`;
+
+      // Aggregate slots across teachers (each with their own appointmentTypeID + calendarID)
+      const byIso = new Map(); // iso -> { iso, teachers: [{id,name,appointmentTypeID}] }
+
+      try {
+        const requests = TEACHERS.map(t => {
+          const url = new URL(WORKER_BASE + '/availability');
+          url.searchParams.set('date', date);
+          url.searchParams.set('appointmentTypeID', t.appointmentTypeID);
+          url.searchParams.set('calendarIDs', t.calendarID); // single cal per request
+          url.searchParams.set('timezone', timezone);
+          return fetch(url).then(r => {
+            if (!r.ok) throw new Error('Availability request failed');
+            return r.json().then(data => ({ teacher: t, data }));
+          });
+        });
+
+        const results = await Promise.all(requests);
+
+        // Merge results
+        results.forEach(({ teacher, data }) => {
+          const slots = Array.isArray(data?.slots) ? data.slots : [];
+          slots.forEach(slot => {
+            const iso = slot.iso || slot.time || slot.datetime;
+            if (!iso) return;
+            if (!byIso.has(iso)) byIso.set(iso, { iso, teachers: [] });
+            const rec = byIso.get(iso);
+            // avoid duplicates if any
+            if (!rec.teachers.find(x => x.id === teacher.calendarID)) {
+              rec.teachers.push({
+                id: teacher.calendarID,
+                name: teacher.name,
+                appointmentTypeID: teacher.appointmentTypeID
+              });
+            }
+          });
+        });
+
+        // Render
+        const items = Array.from(byIso.values()).sort((a,b) => a.iso.localeCompare(b.iso));
+        const fmt = new Intl.DateTimeFormat('en-US', { hour:'2-digit', minute:'2-digit', hour12:false, timeZone: timezone });
+
+        gridEl.innerHTML = '';
+        if (!items.length) {
+          gridEl.innerHTML = '<div>No available times.</div>';
+          return;
+        }
+
+        items.forEach(slot => {
+          const d = new Date(slot.iso);
+          const names = slot.teachers.map(t => t.name).join(', ');
+          const div = document.createElement('div');
+          div.className = 'slot';
+          div.title = names;
+          div.innerHTML = `
+            <div class="time">${fmt.format(d)}</div>
+            <div class="count">${slot.teachers.length} of ${TOTAL_TEACHERS} teachers available</div>
+          `;
+          div.addEventListener('click', () => {
+            const list = slot.teachers.map(t => `• ${t.name} (calendarID: ${t.id}, typeID: ${t.appointmentTypeID})`).join('\n');
+            alert(`Teachers available at ${fmt.format(d)}:\n\n${list}`);
+          });
+          gridEl.appendChild(div);
+        });
+
+      } catch (e) {
+        console.error(e);
+        gridEl.innerHTML = 'Error loading availability. If this is a CORS error, add an "Access-Control-Allow-Origin: *" header on the Worker response.';
+      }
+    }
+  </script>
+</body>
+</html>
